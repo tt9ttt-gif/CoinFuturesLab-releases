@@ -65,7 +65,7 @@ def optional(raw,key,parse):
         return None
 
 def tasks(sym):
-    d={f'f{t}':(FUT,'/fapi/v1/klines',dict(symbol=sym,interval=t,limit=180)) for t in ('1m','5m','15m','1h','4h','1d','1w')}
+    d={f'f{t}':(FUT,'/fapi/v1/klines',dict(symbol=sym,interval=t,limit=240 if t in ('1h','4h','1d','1w') else 180)) for t in ('1m','5m','15m','1h','4h','1d','1w')}
     d['s15m']=(SPOT,'/api/v3/klines',dict(symbol=sym,interval='15m',limit=96))
     for name,path,kwargs in [
         ('funding','/fapi/v1/premiumIndex',{}),('oi','/futures/data/openInterestHist',dict(period='15m',limit=9)),
@@ -184,6 +184,44 @@ def market_direction(daily,four):
     if daily<-.002 and four<-.001: return '하락'
     if abs(daily)<=.002 and abs(four)<=.001: return '횡보'
     return '불확실'
+
+def trend_frame(bars):
+    close=bars.c
+    averages={n:close.ewm(span=n,adjust=False,min_periods=n).mean() for n in (20,50,200)}
+    high,low=structure(bars.iloc[-48:])[::-1]
+    swings=0
+    if len(high)>=2 and len(low)>=2:
+        swings=1 if high[-1]>high[-2] and low[-1]>low[-2] else -1 if high[-1]<high[-2] and low[-1]<low[-2] else 0
+    ema20,ema50=averages[20].iloc[-1],averages[50].iloc[-1]
+    slope=averages[20].iloc[-1]/averages[20].iloc[-5]-1
+    gap=ema20/ema50-1
+    direction=1 if gap>.002 and slope>0 else -1 if gap<-.002 and slope<0 else 0
+    up=bars.h.diff()
+    down=-bars.l.diff()
+    tr=pd.concat([bars.h-bars.l,(bars.h-close.shift()).abs(),(bars.l-close.shift()).abs()],axis=1).max(axis=1)
+    smooth=lambda series: series.ewm(alpha=1/14,adjust=False,min_periods=14).mean()
+    positive=100*smooth(up.where((up>down)&(up>0),0))/smooth(tr)
+    negative=100*smooth(down.where((down>up)&(down>0),0))/smooth(tr)
+    adx=smooth(100*(positive-negative).abs()/(positive+negative).replace(0,np.nan)).iloc[-1]
+    return dict(direction=direction,structure=swings,high=high[-2:],low=low[-2:],
+                ema20=ema20,ema50=ema50,ema200=averages[200].iloc[-1],slope=slope,
+                close=close.iloc[-1],adx=adx,plus_di=positive.iloc[-1],minus_di=negative.iloc[-1])
+
+
+def trend_state(frames):
+    daily,four=frames.get('f1d'),frames.get('f4h')
+    if not daily or not four: return '데이터 부족',0,'미평가','미평가'
+    direction=four['direction']
+    adx=four.get('adx')
+    corroborated=direction and four['structure']==direction and daily['direction']==direction
+    if not direction and not daily['direction'] and adx is not None and adx<20:
+        return '횡보 및 박스권',0,'약함','박스 유지 확인 필요'
+    if not direction or daily['direction']==-direction or four['structure']==-direction:
+        return '추세 약화 또는 전환 가능',0,'혼재','반전 미확인'
+    directional_di=direction*((four.get('plus_di') or 0)-(four.get('minus_di') or 0))
+    strong=corroborated and adx is not None and adx>=25 and directional_di>0
+    return ('강한 ' if strong else '완만한 ')+('상승 추세' if direction==1 else '하락 추세'),direction,('높음' if strong else '보통' if adx is not None else '미평가'),('구조·상위 방향 일치' if corroborated else '추가 확인 필요')
+
 
 def analyze(sym,raw,end,relative):
     bars={k:frame(raw[k],end) for k in ('f1m','f5m','f15m','f1h','f4h')}
@@ -325,10 +363,13 @@ def analyze(sym,raw,end,relative):
         levels[key]={'low':swing_low,'high':swing_high}
     if week is not None:
         f['f1w']={'ema':float(features(week).ema.iloc[-1])}
+    trend_frames={key:trend_frame(series) for key,series in bars.items() if key in ('f15m','f1h','f4h')}
+    if daily is not None: trend_frames['f1d']=trend_frame(frame(raw['f1d'],end))
+    if week is not None: trend_frames['f1w']=trend_frame(week)
     mark=optional(raw,'funding',lambda x:float(x['markPrice']) if abs(int(x['time'])-end)<=180000 else None)
     position_oi=optional(raw,'oi',lambda x:oi_delta if 0<=end-int(x[-1]['timestamp'])<=30*MIN else None)
     position_funding=optional(raw,'funding',lambda x:funding if abs(int(x['time'])-end)<=180000 else None)
-    return dict(position_levels=levels,position_oi=position_oi,position_funding=position_funding,
+    return dict(trend_frames=trend_frames,position_levels=levels,position_oi=position_oi,position_funding=position_funding,
                 position_cvd_price_change=change,symbol=sym,price=current,completed_1m_close=price,last_open_ms=int(bars['f1m'].t.iloc[-1]),regime=regime,market_direction=market_direction(daily,longer['ema']),structure_break=breakout,
                 position_cvd24=cvd,position_cvd_divergence=divergence,
                 position_mark_price=mark,
