@@ -1,6 +1,6 @@
 {
-  "base": "18.10.0",
+  "base": "18.11.0",
   "bump": "minor",
   "channel": "production",
-  "notes": "V18.11: held-position evidence with weekly-through-minute context, cost and liquidation checked structural exits, and position-only monitoring."
+  "notes": "V18.12: risk-first held-position summaries, read-only multi-timeframe trend analysis and conditional retest plans with documented historical comparison."
 }
