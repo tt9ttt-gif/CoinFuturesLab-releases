@@ -108,7 +108,7 @@ def notify(key,signature,text,detected=None,cooldown=0,force=False):
         actual=re.match(r'user/(\d+)/',key)
         if actual and not any(p['id']==int(actual[1]) for p in kv_get(c,'positions',[])): return
         row=c.execute('SELECT signature,queued FROM alerts WHERE key=?',(key,)).fetchone()
-        if row and (row[0]==signature or ((not force or (actual and row[0] in ('스탑 도달','청산 근접','추세·구조 동시 역행'))) and now-row[1]<cooldown)):
+        if row and (row[0]==signature or ((not force or (actual and row[0] in ('스탑 도달','청산 근접','추세·구조 동시 역행','일봉·4시간 역행 확인'))) and now-row[1]<cooldown)):
             return
         c.execute('INSERT OR REPLACE INTO alerts VALUES (?,?,?)',(key,signature,now))
         c.execute('INSERT INTO outbox(body,detected,analyzed,category) VALUES (?,?,?,?)',(text,detected or now,now,kind))
@@ -531,6 +531,10 @@ def position_review(p,m,seed,mode='normal',stamp=None,*,prior=None,plan=None):
     elif structure or adverse:
         action,risk='유지하되 특정 가격 이탈 주의','주의'
 
+    _,trend_direction,trend_strength,_=live.trend_state(m.get('trend_frames',{}))
+    if trend_direction==-side and trend_strength=='높음' and (p.get('leverage') or 0)>=20 and state in ('유지','반대 근거 강화'):
+        state,action,risk='일봉·4시간 역행 확인','위험 축소 검토','높음'
+
     currency=p.get('currency','KRW')
     unit='원' if currency=='KRW' else ' '+currency
     money=lambda amount: '미확인' if amount is None else f'{amount:+,.2f}{unit}'
@@ -651,7 +655,45 @@ def position_review(p,m,seed,mode='normal',stamp=None,*,prior=None,plan=None):
                       f"15분 집계 CVD 24봉 {fmt(m.get('position_cvd24',indicators.get('flow',{}).get('aggregated_CVD24')))} · 다이버전스 {m.get('position_cvd_divergence') or '미확인'}",
                       f"가격 손익 = 진입 명목 × 방향 × (평가가/진입가−1). 수수료 편도 {live.FEE:.3%}, 슬리피지 스트레스 {live.SLIP:.3%}.",
                       f"엔진 유사 진입 관측 {hist.get('sample',0)}건 · 보유 포지션의 예측 확률로 해석 불가"])
-    return state,'\n'.join(lines)
+    return state,prioritize_held(lines,p,m,mode,state,action,risk,plan,profit,money,trigger,evidence)
+
+def prioritize_held(lines,p,m,mode,state,action,risk,plan,profit,money,trigger,evidence):
+    side=p['side']
+    regime,direction,strength,_=live.trend_state(m.get('trend_frames',{}))
+    relation='추세 추종' if direction==side else '역추세 보유' if direction==-side else '방향 일치 미확인'
+    loss=plan.get('loss',0.)
+    if p.get('stop') and p.get('margin'):
+        registered=position_profit(p,p['stop'])
+        if registered: loss=max(loss,-registered['stress']/p['margin'])
+    severe=loss>=.20 or state=='청산 근접' or direction==-side and (p.get('leverage') or 0)>=20
+    first=lines[0] + (' · 위험 축소 검토' if severe and '청산' not in action and '축소' not in action else '')
+    if severe:
+        warning=f"손절 시 증거금의 최대 {loss:.2%} 추정 손실 · " if loss>=.20 else ''
+        first+='\n⚠️ '+warning+(state if state!='유지' else relation)
+    benefits=[line for signal,line in evidence if signal==side]
+    risks=[line for signal,line in evidence if signal==-side]
+    out=[first,f'중장기 {regime} · 강도 {strength} · {relation}',
+         '유리 · '+(benefits[0] if benefits else '동행 근거 미확인'),
+         '위험 · '+(risks[0] if risks else lines[1]),
+         f"현재 손익 {money(profit['gross'] if profit else None)} · 지지 {fmt(m.get('support'))} / 저항 {fmt(m.get('resistance'))}",
+         f"다음 확인 · {fmt(trigger)} 부근 15분 종가 재시험, 반대 체결 압력 지속 여부"]
+    if severe and p.get('margin'):
+        budget=p.get('account_loss_budget')
+        if budget is not None and loss>0:
+            out.append(f"동일 손절 기준 필요 감축률 {max(0,1-budget/(loss*p['margin'])):.1%}")
+        else:
+            out.append('필요 감축 규모는 동일 통화 허용 손실 예산 확인 후 산정합니다.')
+    if mode=='detailed':
+        out.extend(lines[2:])
+    else:
+        cut=next((i for i,line in enumerate(lines) if line.startswith('📊 시장 구조')),len(lines))
+        out.extend(lines[2:cut])
+        if mode=='normal':
+            keep=('직전 자동','추정 진입 수수료','확인된 펀딩','격리 가정','🎯 가격대별 대응','손절 조정 검토','익절 조정 검토')
+            for line in lines[cut:]:
+                if line.startswith(keep) or re.match(r'^\d[\d,.]+ (지지|저항)',line):
+                    if line not in out: out.append(line)
+    return '\n'.join(out)
 
 
 def execution_path(p,stamp):
@@ -1192,9 +1234,116 @@ REPLY_TIMING=threading.local()
 def latest():
     return json.loads(LIVE.read_text(encoding='utf-8')) if LIVE.exists() else {}
 
+def trend_request(message):
+    low=message.strip().lower()
+    if low=='/trend': return live.SYMS
+    if low.startswith('/trend '):
+        return requested_symbols(low)
+    if not low.startswith('/') and requested_symbols(low) and re.search(r'추세|상승장|하락장',low):
+        if trade_intent(low) not in (POSITION_OPEN,POSITION_CLOSE) and not re.search(r'보유|내\s*포지션|예약|지정가',low):
+            return requested_symbols(low)
+    return None
+
+
+def trend_strategy(m,direction):
+    atr=m.get('indicators',{}).get('f15m',{}).get('atr')
+    low,high=m.get('support'),m.get('resistance')
+    price=m['price']
+    if not atr or not low or not high or not low<price<high: return None
+    band=price*atr
+    levels=m.get('position_levels',{})
+    sides=(direction,) if direction else (1,-1)
+    plans=[]
+    for side in sides:
+        anchor=low if side==1 else high
+        boundary='low' if side==1 else 'high'
+        if not any(anchor in levels.get(key,{}).get(boundary,[]) for key in ('f15m','f1h','f4h')):
+            continue
+        entry=round(anchor+side*.2*band,2)
+        stop=round(anchor-side*.5*band,2)
+        if side*(entry-stop)<=0 or stop<=0: continue
+        opposite='high' if side==1 else 'low'
+        targets={high if side==1 else low}
+        if direction:
+            targets.update(x for k in ('f15m','f1h','f4h') for x in levels.get(k,{}).get(opposite,[]))
+        risk=side*(entry-stop*(1-side*live.SLIP))/entry+2*live.FEE
+        exits=[]
+        for level in sorted(targets,key=lambda x:side*x):
+            target=round(level-side*.15*band,2)
+            reward=side*(target*(1-side*live.SLIP)-entry)/entry-2*live.FEE
+            if reward>=risk and (not exits or abs(target-exits[-1][0])>=band):
+                exits.append((target,level,reward/risk))
+            if len(exits)==2: break
+        if exits: plans.append((side,entry,stop,anchor,exits,band))
+    return plans
+
+
+def trend_review(m,stamp,mode):
+    frames=m.get('trend_frames',{})
+    regime,direction,strength,continuation=live.trend_state(frames)
+    plans=trend_strategy(m,direction) if direction or regime=='횡보 및 박스권' else []
+    lines=[f"📊 {m['symbol']} · {regime}",
+           f"강도 {strength} / 지속 판단 {continuation} · "+('조건 충족 대기' if plans else '관망'),
+           '주의 · 15분 종가와 체결 방향 확인 전에는 추격 진입을 보류합니다.']
+    current=m['price']
+    labels={'f1w':'주봉','f1d':'일봉','f4h':'4시간','f1h':'1시간','f15m':'15분'}
+    names={1:'상승',-1:'하락',0:'혼재'}
+    for key,label in labels.items():
+        row=frames.get(key)
+        if not row:
+            lines.append(f'{label} · 자료 미확인')
+            continue
+        lines.append(f"{label} · EMA 배열·기울기 {names[row['direction']]}, 최근 고점·저점 {names[row['structure']]}"
+                     + (f" · ADX {fmt(row.get('adx'))}" if key=='f4h' or mode=='detailed' else ''))
+        if mode=='detailed':
+            lines.append(f"EMA20/50/200 {fmt(row['ema20'])} / {fmt(row['ema50'])} / {fmt(row.get('ema200'))} · 4봉 기울기 {row['slope']:+.2%} · DMI {fmt(row.get('plus_di'))}/{fmt(row.get('minus_di'))}")
+    if frames.get('f1w',{}).get('direction') and frames.get('f4h',{}).get('direction')==-frames['f1w']['direction']:
+        lines.append('주봉과 4시간 방향이 충돌합니다. 중기 움직임의 장기 지속 판단을 유보합니다.')
+    if mode!='simple':
+        a=m.get('indicators',{}).get('f15m',{})
+        if a.get('flow') is not None and a.get('volume') is not None:
+            lines.append(f"15분 최근 6봉 거래량 {a['volume']:.2f}배 · 순공격 체결 {a['flow']:+.1%}. 가격이 같은 방향으로 움직이는지 확인해야 합니다.")
+        for _,line in holding_evidence(m,direction)[:(4 if mode=='detailed' else 2)]:
+            lines.append(line.replace('보유 방향', '추세 방향'))
+        fast=m.get('indicators',{})
+        for key,label in [('f5m','5분'),('f1m','1분')]:
+            row=fast.get(key,{})
+            if row.get('r6') is not None and row.get('flow') is not None:
+                lines.append(f"{label} 6봉 가격 {row['r6']:+.2%} · 순공격 체결 {row['flow']:+.1%} · 재시험 직후 타이밍 확인용")
+    for side,entry,stop,anchor,exits,band in plans or []:
+        distance=side*(current-entry)
+        family='추세 재시험' if direction else '박스 경계 반전'
+        lines.extend([f"{'롱' if side==1 else '숏'} {family} · 후보 {fmt(entry)} USDT",
+                      f"{fmt(anchor)} 경계 재시험 후 15분 종가 방어와 {'매수' if side==1 else '매도'} 체결 회복 확인",
+                      f"손절 {fmt(stop)} · 경계 밖 15분 ATR 0.5배. 종가가 경계를 역방향 이탈하면 진입 시나리오 취소",
+                      '현재가 추격 주의 · '+('진입 후보에서 ATR 1배 이상 이격' if distance>band else '재시험 전 조건 미충족')+' · 재시험 없이 진행하면 미체결'])
+        for i,(target,level,ratio) in enumerate(exits,1):
+            lines.append(f"{i}차 {'중간 구조' if i==1 else '확장 목표'} {fmt(target)} · 스윙 {fmt(level)} 앞 · 비용 반영 {ratio:.2f}:1")
+    lines.append(f"현재 {fmt(current)} · 지지 {fmt(m.get('support'))} · 저항 {fmt(m.get('resistance'))} USDT")
+    lines.append('전환 확인 · 반대쪽 경계 종가 돌파 후 1시간봉 재시험과 새로운 고점·저점 구조 확인')
+    hist=[row.get('historical',{}) for row in m.get('directions',[]) if row.get('side')==direction]
+    sample=hist[0].get('sample',0) if hist else 0
+    lines.append('별도 시간순 1시간봉 비교에서 세 전략군 모두 비용 후 평균 손익이 음수였습니다. 아래 유사 사례는 이번 진입 계획의 검증 결과와 구분합니다.')
+    lines.append(f"기존 유사 구간 {sample}건 · 이번 진입 가격의 체결·승률은 별도 검증 필요")
+    if mode=='detailed': lines.append('강한 추세 기준 · 일봉·4시간 EMA 방향과 4시간 스윙이 일치, ADX ≥25, DMI 동행. 박스 기준 · 일봉·4시간 방향 혼재 및 ADX <20.')
+    lines.append(f"Binance USD-M 완료 봉 · {timestamp(stamp)}")
+    return '\n'.join(lines)
+
+
 def handle(message,identity='cmd'):
     low=message.strip().lower()
     if low in ('/version','/update') or low.startswith('/update '): return autoupdate.command(low)
+    query=trend_request(message)
+    if query is not None:
+        if not query: return '사용법 · /trend eth, /trend btc, /trend'
+        report=manual_report(query)
+        stamp=report['completed_through_utc']
+        if abs((datetime.now(timezone.utc)-datetime.fromisoformat(stamp)).total_seconds())>150:
+            return '최신 완료 봉 자료 부족 · 추세 판단 유보'
+        by_symbol={m['symbol']:m for m in report['market']}
+        mode=get('format','normal')
+        return '\n\n'.join(trend_review(by_symbol[symbol],stamp,mode) if symbol in by_symbol
+                            else f'{symbol} · 최신 자료 부족' for symbol in query)
     prior=get('context/'+identity,{})
     context=parse(message,prior)
     seed=get('seed',3_000_000)
@@ -1214,7 +1363,7 @@ def handle(message,identity='cmd'):
             put('format',args[1])
             return '메시지 상세도: '+args[1]
         return '/format simple | /format normal | /format detailed'
-    if low=='/help': return HELP+'\n등록: 이더 숏 진입가 1750 · 거래종료: 이더 거래종료 /pos close 번호 · 예약 분석: 이더 1700 롱 예약 · 상태: /pos'+'\n/pos add 번호 가격 금액 통화 · /pos margin 번호 금액 통화 · /pos leverage 번호 배수 · /pos time 번호 날짜 시각 · /pos reduce 번호 비율 · /pos close 번호'
+    if low=='/help': return HELP+'\n추세 조회 · /trend btc, /trend eth, /trend'+'\n등록: 이더 숏 진입가 1750 · 거래종료: 이더 거래종료 /pos close 번호 · 예약 분석: 이더 1700 롱 예약 · 상태: /pos'+'\n/pos add 번호 가격 금액 통화 · /pos margin 번호 금액 통화 · /pos leverage 번호 배수 · /pos time 번호 날짜 시각 · /pos reduce 번호 비율 · /pos close 번호'
     if low=='/status': return json.dumps(dict(get('status',{}),market_monitor='on',managed_positions=len(get('positions',[]))),ensure_ascii=False)
     if low=='/paper':
         accounts=latest().get('paper',{}).get('accounts',{})
@@ -1392,7 +1541,7 @@ def publish(report,detected):
             if state!='유지':
                 details=body.splitlines()
                 adjustments=[line for line in details if '조정 검토 ' in line]
-                notify(key,state,'\n'.join(line for line in details if line not in adjustments),detected,cooldown=1800,force=state in ('스탑 도달','청산 근접','추세·구조 동시 역행'))
+                notify(key,state,'\n'.join(line for line in details if line not in adjustments),detected,cooldown=1800,force=state in ('스탑 도달','청산 근접','추세·구조 동시 역행','일봉·4시간 역행 확인'))
                 if adjustments:
                     notify(f"user/{p['id']}/adjust",'|'.join(line.split(' · ',1)[0] for line in adjustments),
                            f"등록 #{p['id']} 가격 조정 검토 · {state}\n"+'\n'.join(adjustments),detected,cooldown=1800)
