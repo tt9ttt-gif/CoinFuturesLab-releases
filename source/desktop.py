@@ -1491,8 +1491,13 @@ def entry_decision(m):
     frames=m.get('trend_frames',{})
     regime,side,_,_=live.trend_state(frames)
     bars=m.get('trend_closed_bars',[])
-    if not bars or not side:
-        return None,None,['종가 자료 부족 또는 일봉·4시간 구조의 방향 합의 부족']
+    if not bars or not frames.get('f1d') or not frames.get('f4h'):
+        return None,None,['일봉·4시간·15분 완료 봉 자료가 부족합니다.']
+    if not side:
+        words={-1:'하락',0:'혼재',1:'상승'}
+        daily=words[frames['f1d']['direction']]
+        four=words[frames['f4h']['direction']]
+        return None,None,[f'일봉 {daily} / 4시간 {four}. 두 시간대와 스윙 구조를 종합하면 진입 방향을 확정하기 어렵습니다.']
     _,_,_,close,bar_flow=bars[-1]
     scenarios=trend_scenarios(dict(m,price=close),side)
     plan=next((p for p in scenarios if p.get('instant')),None)
