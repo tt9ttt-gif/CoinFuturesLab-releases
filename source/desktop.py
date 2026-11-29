@@ -1481,6 +1481,168 @@ def trend_review(m,stamp,mode,previous=None,counts=None):
     return '\n'.join(lines)
 
 
+# This ledger is independent of paper accounts and the V18.12 research cohort.
+DECISION_ENTRY_BARS=2
+DECISION_EXIT_BARS=192
+DECISION_PENETRATION=.0002
+
+
+def entry_decision(m):
+    frames=m.get('trend_frames',{})
+    regime,side,_,_=live.trend_state(frames)
+    bars=m.get('trend_closed_bars',[])
+    if not bars or not side:
+        return None,None,['종가 자료 부족 또는 일봉·4시간 구조의 방향 합의 부족']
+    _,_,_,close,bar_flow=bars[-1]
+    scenarios=trend_scenarios(dict(m,price=close),side)
+    plan=next((p for p in scenarios if p.get('instant')),None)
+    candidate=next((p for p in scenarios if p.get('aligned') and not p['instant']
+                    and p['rr'] and p['rr']>=1.5),None)
+    daily=frames['f1d']
+    four=frames['f4h']
+    hourly=frames.get('f1h',{})
+    short=frames.get('f15m',{})
+    week=frames.get('f1w',{})
+    reasons=[]
+    if daily['direction']!=side or four['structure']!=side or week.get('direction')==-side:
+        reasons.append('상위 추세와 구조의 합의가 부족합니다.')
+    elif short.get('direction')==-side or hourly.get('direction')==-side:
+        bias='롱' if side==1 else '숏'
+        reasons.append(f'중기 {bias} 쪽은 일봉 방향과 4시간 스윙이 지지하지만 단기 흐름이 역행합니다.')
+    elif short.get('structure')!=side or hourly.get('structure')!=side:
+        reasons.append('1시간·15분 스윙이 같은 방향으로 확인되지 않았습니다.')
+    if bar_flow is None or side*bar_flow<.05:
+        reasons.append('마지막 15분 완료 봉에서 추세 방향의 순공격 체결 우위가 5%p에 못 미쳤거나 미확인입니다.')
+    atr=m.get('indicators',{}).get('f15m',{}).get('atr') or 0
+    if not plan or not plan['rr'] or side*(close-plan['anchor'])<0:
+        reasons.append('가격이 구조 기준선 부근의 유효한 진입 범위를 벗어났거나 목표가 근거가 부족합니다.')
+    elif plan['risk']>.015:
+        reasons.append(f"비용 포함 구조 손절 위험 {plan['risk']:.2%}가 명목액 기준 1.50%를 넘습니다.")
+    elif plan['rr']<1.5:
+        reasons.append(f"비용 후 손익비 {plan['rr']:.2f}:1이 최소 1.50:1에 못 미칩니다.")
+    elif abs(m['price']-close)>close*atr*.25:
+        reasons.append(f"현재가가 15분 종가 {fmt(close)}에서 ATR 0.25배 이상 벗어났습니다.")
+    if reasons:
+        return None,candidate,reasons
+    return plan,candidate,[f'{regime} · 일봉 방향과 4시간 스윙 동행',
+                           '1시간·15분 구조와 완료 봉의 공격 체결 방향 동행',
+                           '구조 기준선 근처이며 비용 포함 손절·손익비 기준 충족']
+
+
+def decision_forward_step(state,m,plan):
+    bars=m.get('trend_closed_bars',[])
+    if not bars: return state
+    newest=bars[-1][0]
+    if newest<state.get('cursor',-1): return state
+    cursor=state.get('cursor',newest)
+    active_plans=[dict(p) for p in state.get('active',[])]
+    counts=state.get('counts',{}).copy()
+    last_signal=state.get('last_signal',-1)
+    net=state.get('net',0.)
+    for t,high,low,close,_ in bars:
+        if t<=cursor: continue
+        for active in active_plans[:]:
+            outcome=None
+            side,e,s,tp=(active[k] for k in ('side','entry','stop','target'))
+            adverse=low if side==1 else high
+            favorable=high if side==1 else low
+            if t!=cursor+TREND_BAR_MS:
+                outcome='gap'
+            elif not active.get('filled'):
+                if t<active['eligible']:
+                    continue
+                if side*(close-active['anchor'])<0:
+                    outcome='unfilled'
+                elif side*(adverse-e)<-e*DECISION_PENETRATION:
+                    active['filled']=t
+                    counts['filled']=counts.get('filled',0)+1
+                elif t-active['eligible']>=(DECISION_ENTRY_BARS-1)*TREND_BAR_MS:
+                    outcome='unfilled'
+            if active.get('filled') and outcome is None:
+                if side*(adverse-s)<=0:
+                    outcome='stop'
+                    opened=m.get('trend_bar_opens',{}).get(str(t),s)
+                    exit_px=(min(s,opened) if side==1 else max(s,opened))*(1-side*live.SLIP)
+                elif t>active['filled'] and side*(favorable-tp)>tp*DECISION_PENETRATION:
+                    outcome='target'
+                    exit_px=tp
+                elif t-active['filled']>=DECISION_EXIT_BARS*TREND_BAR_MS:
+                    outcome='unresolved'
+            if outcome:
+                counts[outcome]=counts.get(outcome,0)+1
+                if outcome in ('stop','target'):
+                    net+=side*(exit_px-e)/e-live.FEE*(1+exit_px/e)
+                active_plans.remove(active)
+        cursor=t
+    if plan and newest>last_signal:
+        active={k:plan[k] for k in ('side','entry','stop','target','anchor')}
+        observed=m.get('last_open_ms',newest)+60_000
+        active['eligible']=max(newest+TREND_BAR_MS, -(-observed//TREND_BAR_MS)*TREND_BAR_MS)
+        active_plans.append(active)
+        last_signal=newest
+        counts['signals']=counts.get('signals',0)+1
+    return dict(cursor=cursor,active=active_plans,last_signal=last_signal,counts=counts,net=net)
+
+
+def observe_decision(m,plan):
+    if not m.get('trend_closed_bars'): return {}
+    from contextlib import closing
+    try:
+        with closing(db()) as conn,conn:
+            conn.execute('BEGIN IMMEDIATE')
+            key='decision-forward/v18.14/'+m['symbol']
+            state=kv_get(conn,key,{})
+            updated=decision_forward_step(state,m,plan)
+            if updated!=state: kv_put(conn,key,updated)
+            return updated
+    except sqlite3.Error:
+        LOG.exception('Failed to store entry decision for %s',m['symbol'])
+        return {}
+
+
+def entry_reply(m,stamp,mode,previous=None):
+    plan,candidate,reasons=entry_decision(m)
+    state=observe_decision(m,plan)
+    label=('롱' if plan['side']==1 else '숏')+' 진입 조건 충족' if plan else '관망'
+    lines=[f"{m['symbol']} · {label}"]
+    if plan:
+        lines.extend([
+            f"지정가 {fmt(plan['entry'])} · 손절 {fmt(plan['stop'])} · 익절 {fmt(plan['target'])} USDT",
+            f"비용 후 {plan['rr']:.2f}:1 · 명목액 대비 손절 위험 {plan['risk']:.2%}",
+            f"무효화 · 15분 종가가 {fmt(plan['anchor'])} {'아래' if plan['side']==1 else '위'}로 마감하거나 신호 이후 온전히 관찰 가능한 15분봉 두 개 내 미체결"])
+    else:
+        lines.append(f"확인 가격 · 지지 {fmt(m.get('support'))} / 저항 {fmt(m.get('resistance'))} USDT")
+        if candidate:
+            lines.append(f"조건부 후보 · {candidate['condition']} ({fmt(candidate['anchor'])})")
+            lines.append(f"후보 손절 {fmt(candidate['stop'])} · 명목액 대비 추정 위험 {candidate['risk']:.2%}")
+        else:
+            lines.append('손절 위험 · 확인된 진입 계획이 없어 산정 보류')
+    lines.extend('• '+reason for reason in reasons[:3])
+    counts=state.get('counts',{})
+    resolved=counts.get('target',0)+counts.get('stop',0)
+    if state:
+        lines.append(f"새 규칙 전진 모의 · 신호 {counts.get('signals',0)} / 미체결 {counts.get('unfilled',0)} / 익절 {counts.get('target',0)} / 손절 {counts.get('stop',0)}")
+    if resolved<30:
+        lines.append('성과 판단 유보 · 익절·손절 판정 30건 미만')
+    elif state:
+        lines.append(f"청산분 합산 순손익 {state['net']:+.2%} · 동일 명목액 기준 · 펀딩 제외")
+    if mode=='detailed':
+        lines.append(trend_changes(previous or {},trend_snapshot(m)))
+        lines.extend(line.replace('보유 방향','평가 방향').replace('역행 이탈이면 축소를 검토합니다','역행 이탈이면 진입을 재평가합니다')
+                     for _,line in holding_evidence(m,plan['side'] if plan else 0))
+        for name,row in m.get('trend_frames',{}).items():
+            if row: lines.append(f"{name[1:]} · EMA20/50/200 {fmt(row.get('ema20'))}/{fmt(row.get('ema50'))}/{fmt(row.get('ema200'))} · ADX {fmt(row.get('adx'))}")
+        lines.append(f"관찰 제외 · 자료 공백 {counts.get('gap',0)} / 관찰 기간 내 미청산 {counts.get('unresolved',0)}")
+        if resolved: lines.append(f"동일 명목액 기준 관찰 청산분 순손익 합계 {state['net']:+.2%} · 펀딩 제외")
+    lines.append(f"현재 {fmt(m['price'])} USDT · Binance 완료 봉 {timestamp(stamp)}")
+    return '\n'.join(lines)
+
+
+def plain_entry_question(message):
+    return (not message.startswith('/') and not re.search(r'예약|지정가|손절|익절|레버리지|증거금|롱|숏|\d',message)
+            and bool(re.search(r'들어가(?:도|[?？\s]|$)|들어갈까|진입\s*(?:해도|할까|해\?|해$|괜찮)',message)))
+
+
 def handle(message,identity='cmd'):
     low=message.strip().lower()
     if low in ('/version','/update') or low.startswith('/update '): return autoupdate.command(low)
@@ -1499,8 +1661,8 @@ def handle(message,identity='cmd'):
             if m is None:
                 replies.append(f'{symbol} · 최신 자료 부족')
                 continue
-            previous,counts=observe_trend(m,identity)
-            replies.append(trend_review(m,stamp,mode,previous,counts))
+            previous,_=observe_trend(m,identity)
+            replies.append(entry_reply(m,stamp,mode,previous))
         return '\n\n'.join(replies)
     prior=get('context/'+identity,{})
     context=parse(message,prior)
@@ -1576,6 +1738,8 @@ def handle(message,identity='cmd'):
         if old and old!=current:
             market['manual_change']=f"{old['direction']} / {old['status']} → {direction} / {current['status']}"
         put(key,current)
+    if plain_entry_question(low):
+        return '\n\n'.join(entry_reply(m,report['completed_through_utc'],get('format','normal')) for m in query)
     note='\n익절가를 높일 경우 비교할 가격을 입력하세요. 예: 익절가 1750' if '익절가를 더' in low else ''
     if '아까' in low or '아직 유효' in low:
         note+='\n이전 제안과 비교할 때는 기존 진입가·손절가를 입력하세요. 현재 양방향 근거와 확인 조건을 다시 계산했습니다.'
@@ -1677,6 +1841,7 @@ def publish(report,detected):
             observe_trend(m)
         except sqlite3.Error:
             LOG.exception('Failed to persist trend observation for %s',m['symbol'])
+        observe_decision(m,entry_decision(m)[0])
         market_key='market-state/'+m['symbol']
         previous=get(market_key,{})
         values={k:m.get(k) for k in ('funding','oi_change')}
