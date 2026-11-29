@@ -371,7 +371,8 @@ def analyze(sym,raw,end,relative):
     position_funding=optional(raw,'funding',lambda x:funding if abs(int(x['time'])-end)<=180000 else None)
     trend_closed_bars=[[int(row.t),row.h,row.l,row.c,(2*row.buy-row.v)/row.v if row.v>0 else None]
                        for row in bars['f15m'].itertuples()]
-    return dict(trend_frames=trend_frames,trend_closed_bars=trend_closed_bars,position_levels=levels,position_oi=position_oi,position_funding=position_funding,
+    trend_bar_opens={str(int(row.t)):row.o for row in bars['f15m'].itertuples()}
+    return dict(trend_frames=trend_frames,trend_closed_bars=trend_closed_bars,trend_bar_opens=trend_bar_opens,position_levels=levels,position_oi=position_oi,position_funding=position_funding,
                 position_cvd_price_change=change,symbol=sym,price=current,completed_1m_close=price,last_open_ms=int(bars['f1m'].t.iloc[-1]),regime=regime,market_direction=market_direction(daily,longer['ema']),structure_break=breakout,
                 position_cvd24=cvd,position_cvd_divergence=divergence,
                 position_mark_price=mark,
