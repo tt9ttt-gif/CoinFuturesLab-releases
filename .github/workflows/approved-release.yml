@@ -30,6 +30,7 @@ jobs:
       - run: python ci/test_v1810.py
       - run: python ci/test_v1811.py
       - run: python ci/test_v1812.py
+      - run: python ci/test_v1813.py
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: validate
