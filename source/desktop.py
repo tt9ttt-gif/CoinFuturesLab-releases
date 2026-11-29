@@ -1281,56 +1281,202 @@ def trend_strategy(m,direction):
     return plans
 
 
-def trend_review(m,stamp,mode):
+TREND_BAR_MS=900_000
+TREND_ENTRY_WINDOW=16
+TREND_EXIT_WINDOW=192
+
+
+def trend_snapshot(m):
+    frames=m.get('trend_frames',{})
+    return dict(at=m.get('last_open_ms',0), regime=live.trend_state(frames)[0],
+                frames={k:[v['direction'],v['structure']] for k,v in frames.items() if v},
+                flow=m.get('indicators',{}).get('f15m',{}).get('flow'),
+                close=m.get('completed_1m_close',m['price']),support=m.get('support'),resistance=m.get('resistance'))
+
+
+def trend_changes(previous,current):
+    if not previous: return '이전 조회 기록 없음'
+    if previous['at']>=current['at']: return '이전 조회 이후 새 완료 봉 없음'
+    changes=[]
+    if previous['regime']!=current['regime']:
+        changes.append(f"{previous['regime']} → {current['regime']}")
+    for key,label in [('f1w','주봉'),('f1d','일봉'),('f4h','4시간'),('f1h','1시간'),('f15m','15분')]:
+        if key in previous['frames'] and key in current['frames'] and previous['frames'][key]!=current['frames'][key]:
+            names={-1:'하락',0:'혼재',1:'상승'}
+            old,new=previous['frames'][key],current['frames'][key]
+            changes.append(f'{label} 방향/스윙 {names[old[0]]}/{names[old[1]]} → {names[new[0]]}/{names[new[1]]}')
+    old,new=previous['flow'],current['flow']
+    if old is not None and new is not None and abs(new-old)>=.08:
+        changes.append(f'15분 순공격 체결 비중 {old:+.1%} → {new:+.1%}')
+    for key,label in [('support','지지 하향 이탈'),('resistance','저항 상향 돌파')]:
+        level=previous[key]
+        side=-1 if key=='support' else 1
+        if level and side*(previous['close']-level)<=0<side*(current['close']-level):
+            changes.append(f'이전 {label} {fmt(level)} (완료 1분 종가)')
+    return ' · '.join(changes) or '이전 조회 대비 뚜렷한 구조·수급 변화 없음'
+
+
+def trend_scenarios(m,direction):
+    current,lo,hi=m['price'],m.get('support'),m.get('resistance')
+    atr=m.get('indicators',{}).get('f15m',{}).get('atr')
+    if not (atr and atr>0 and lo and hi and 0<lo<hi): return []
+    band=current*atr
+    levels=m.get('position_levels',{})
+    rows=[]
+    for name,side,anchor,instant in (
+        ('현재가 즉시 진입',direction,lo if direction==1 else hi,True),
+        ('지지 이탈 후 재시험',-1,lo,False),
+        ('저항 반등 실패',-1,hi,False),
+        ('상승 전환 확인',1,hi,False)):
+        if not side:
+            rows.append(dict(name=name,rr=None))
+            continue
+        entry=current if instant else round(anchor+side*.2*band,2)
+        stop=round(anchor-side*.5*band,2)
+        boundary='high' if side==1 else 'low'
+        pool={lo,hi}
+        pool.update(x for k in ('f15m','f1h','f4h') for x in levels.get(k,{}).get(boundary,[]))
+        chance=sorted((x for x in pool if side*(x-entry)>band*.15),key=lambda x:side*x)
+        aligned=direction==side
+        risk=side*(entry-stop*(1-side*live.SLIP))/entry+2*live.FEE
+        target=round(chance[0]-side*.15*band,2) if chance else None
+        reward=side*(target-entry)/entry-2*live.FEE if target else None
+        ratio=reward/risk if stop>0 and side*(entry-stop)>0 and reward and reward>0 and risk>0 else None
+        if instant and (not aligned or side*(entry-anchor)>band):
+            ratio=None
+        if name=='지지 이탈 후 재시험':
+            condition='15분 종가 지지 이탈 → 되돌림이 지지 아래에서 막히고 공격 매도 우세'
+        elif name=='저항 반등 실패':
+            condition='저항 접촉 후 15분 종가가 저항 아래에 머물고 공격 매도 우세'
+        elif name=='상승 전환 확인':
+            condition='1시간 종가 저항 돌파 → 15분 재시험에서 저항 위 지지 및 공격 매수 우세'
+        else:
+            condition='15분 구조·공격 체결이 추세와 동행하고 기준선에서 ATR 1배 이내'
+        rows.append(dict(name=name,side=side,anchor=anchor,entry=entry,stop=stop,target=target,
+                         rr=ratio,risk=risk,reward=reward,condition=condition,aligned=aligned,instant=instant))
+    return rows
+
+
+def trend_forward_step(state,m):
+    bars=m.get('trend_closed_bars',[])
+    if not bars: return state
+    state=state.copy()
+    cursor=state.get('cursor',bars[-1][0])
+    if bars[-1][0]<=state.get('cursor',-1): return state
+    plans=[dict(p) for p in state.get('pending',[])]
+    counts=state.get('counts',{}).copy()
+    for t,high,low,close,flow in bars:
+        if t<=cursor: continue
+        if t!=cursor+TREND_BAR_MS:
+            counts['gap']=counts.get('gap',0)+len(plans)
+            plans=[]
+        cursor=t
+        for p in plans[:]:
+            side,e,s,a,tp=p['side'],p['entry'],p['stop'],p['anchor'],p['target']
+            outcome=None
+            if p.get('filled'):
+                # The fill candle can stop out, but cannot establish target-first.
+                if side*((low if side==1 else high)-s)<=0: outcome='stop'
+                elif side*((high if side==1 else low)-tp)>tp*.0002: outcome='target'
+                elif t-p['filled']>=TREND_EXIT_WINDOW*TREND_BAR_MS: outcome='unresolved'
+            elif t-p['created']>TREND_ENTRY_WINDOW*TREND_BAR_MS or side*(close-a)<0:
+                outcome='no_entry'
+            elif p.get('confirmed'):
+                if side*((low if side==1 else high)-e)<-e*.0002:
+                    p['filled']=t
+                    counts['filled']=counts.get('filled',0)+1
+                    if side*((low if side==1 else high)-s)<=0: outcome='stop'
+            elif low<=a+p['band']*.2 and high>=a-p['band']*.2 and side*(close-a)>0 and flow is not None and side*flow>0:
+                p['confirmed']=t
+            if outcome:
+                counts[outcome]=counts.get(outcome,0)+1
+                plans.remove(p)
+    if not plans:
+        regime,direction,_,_=live.trend_state(m.get('trend_frames',{}))
+        if direction or regime=='횡보 및 박스권':
+            observed=dict(m,price=m.get('completed_1m_close',m['price']))
+            for side,e,s,a,exits,band in trend_strategy(observed,direction) or []:
+                plans.append(dict(side=side,entry=e,stop=s,anchor=a,target=exits[0][0],band=band,created=cursor))
+    return dict(cursor=cursor,pending=plans,counts=counts)
+
+
+def observe_trend(m,identity=None):
+    if not m.get('trend_closed_bars'): return {},{}
+    from contextlib import closing
+    with closing(db()) as conn,conn:
+        conn.execute('BEGIN IMMEDIATE')
+        key='trend-forward/v18.12/'+m['symbol']
+        state=kv_get(conn,key,{})
+        updated=trend_forward_step(state,m)
+        if updated!=state: kv_put(conn,key,updated)
+        previous={}
+        if identity is not None:
+            key=f"trend-query/{identity}/{m['symbol']}"
+            previous=kv_get(conn,key,{})
+            snap=trend_snapshot(m)
+            if snap['at']>previous.get('at',-1): kv_put(conn,key,snap)
+        return previous,updated.get('counts',{})
+
+
+def trend_review(m,stamp,mode,previous=None,counts=None):
     frames=m.get('trend_frames',{})
     regime,direction,strength,continuation=live.trend_state(frames)
-    plans=trend_strategy(m,direction) if direction or regime=='횡보 및 박스권' else []
-    lines=[f"📊 {m['symbol']} · {regime}",
-           f"강도 {strength} / 지속 판단 {continuation} · "+('조건 충족 대기' if plans else '관망'),
-           '주의 · 15분 종가와 체결 방향 확인 전에는 추격 진입을 보류합니다.']
-    current=m['price']
-    labels={'f1w':'주봉','f1d':'일봉','f4h':'4시간','f1h':'1시간','f15m':'15분'}
-    names={1:'상승',-1:'하락',0:'혼재'}
-    for key,label in labels.items():
-        row=frames.get(key)
-        if not row:
-            lines.append(f'{label} · 자료 미확인')
+    short=frames.get('f15m',{}).get('direction')
+    four=frames.get('f4h',{}).get('direction')
+    higher_conflict=any(four and frames.get(k,{}).get('direction')==-four for k in ('f1w','f1d'))
+    conflict='충돌' if higher_conflict or (direction and short==-direction) else (
+        '판단 보류' if not direction or not short else '동행')
+    scenarios=trend_scenarios(m,direction)
+    priority=next((p for p in scenarios if p['rr'] and not p['instant'] and p['aligned'] and p['rr']>=1),None)
+    immediate=next((p for p in scenarios if p['rr'] and p['instant'] and p['rr']>=1),None)
+    flow=m.get('indicators',{}).get('f15m',{}).get('flow')
+    immediate_ok=bool(immediate and conflict=='동행' and flow is not None and direction*flow>0
+                      and frames.get('f15m',{}).get('structure')==direction)
+    decision='현재가 검토 가능' if immediate_ok else ('조건부 대기' if priority else '관망')
+    top='상·하위 흐름 충돌' if conflict=='충돌' else ('재시험·수급 확인 전 추격 위험' if not immediate_ok else '완료 봉 기준과 실제 체결 여건은 달라질 수 있음')
+    lines=[f"📊 {m['symbol']} · {regime} | 강도 {strength}",
+           f"결론 · {decision} / 상위·단기 {conflict}",
+           f"현재 {fmt(m['price'])} · 지지 {fmt(m.get('support'))} · 저항 {fmt(m.get('resistance'))} USDT",
+           f"우선 조건 · {priority['name']} {fmt(priority['anchor'])}" if priority else '우선 조건 · 구조와 비용을 충족하는 대기 계획 재확인',
+           f"핵심 위험 · {top}"]
+    if priority:
+        lines.append(f"판단 변경 · {priority['condition']} / 기준선 반대편 종가 안착 시 취소")
+    lines.append(trend_changes(previous or {},trend_snapshot(m)))
+    for p in scenarios:
+        if mode=='simple' and p is not priority and p is not immediate: continue
+        if p['rr'] is None:
+            lines.append(f"{p['name']} · 진입 계획 보류. 추격 위험 또는 구조상 유효한 손익 산정 부족")
             continue
-        lines.append(f"{label} · EMA 배열·기울기 {names[row['direction']]}, 최근 고점·저점 {names[row['structure']]}"
-                     + (f" · ADX {fmt(row.get('adx'))}" if key=='f4h' or mode=='detailed' else ''))
+        lines.extend([f"{p['name']} · {'롱' if p['side']==1 else '숏'} {fmt(p['entry'])} / 구조 손절 {fmt(p['stop'])} / 첫 목표 {fmt(p['target'])} · 비용 후 {p['rr']:.2f}:1",
+                      f"확인 · {p['condition']}. {fmt(p['anchor'])} 기준 반대편 종가 안착 시 취소. 지정가 도달만으로 체결 미확정."])
         if mode=='detailed':
-            lines.append(f"EMA20/50/200 {fmt(row['ema20'])} / {fmt(row['ema50'])} / {fmt(row.get('ema200'))} · 4봉 기울기 {row['slope']:+.2%} · DMI {fmt(row.get('plus_di'))}/{fmt(row.get('minus_di'))}")
-    if frames.get('f1w',{}).get('direction') and frames.get('f4h',{}).get('direction')==-frames['f1w']['direction']:
-        lines.append('주봉과 4시간 방향이 충돌합니다. 중기 움직임의 장기 지속 판단을 유보합니다.')
+            lines.append(f"명목가 기준 추정 · 목표 +{p['reward']:.2%} · 스탑 -{p['risk']:.2%}")
     if mode!='simple':
-        a=m.get('indicators',{}).get('f15m',{})
-        if a.get('flow') is not None and a.get('volume') is not None:
-            lines.append(f"15분 최근 6봉 거래량 {a['volume']:.2f}배 · 순공격 체결 {a['flow']:+.1%}. 가격이 같은 방향으로 움직이는지 확인해야 합니다.")
-        for _,line in holding_evidence(m,direction)[:(4 if mode=='detailed' else 2)]:
-            for wording in ('보유 방향에 유리', '보유 방향에 불리', '보유 방향에 중립','보유 방향 판단은 중립입니다'):
-                if not direction: line=line.replace(wording,'방향 판정 보류')
-            lines.append(line.replace('보유 방향', '추세 방향').replace('역행 이탈이면 축소를 검토합니다','이탈이면 시나리오를 재평가합니다'))
-        fast=m.get('indicators',{})
-        for key,label in [('f5m','5분'),('f1m','1분')]:
-            row=fast.get(key,{})
-            if row.get('r6') is not None and row.get('flow') is not None:
-                lines.append(f"{label} 6봉 가격 {row['r6']:+.2%} · 순공격 체결 {row['flow']:+.1%} · 재시험 직후 타이밍 확인용")
-    for side,entry,stop,anchor,exits,band in plans or []:
-        distance=side*(current-entry)
-        family='추세 재시험' if direction else '박스 경계 반전'
-        lines.extend([f"{'롱' if side==1 else '숏'} {family} · 후보 {fmt(entry)} USDT",
-                      f"{fmt(anchor)} 경계 재시험 후 15분 종가 방어와 {'매수' if side==1 else '매도'} 체결 회복 확인",
-                      f"손절 {fmt(stop)} · 경계 밖 15분 ATR 0.5배. 종가가 경계를 역방향 이탈하면 진입 시나리오 취소",
-                      '현재가 추격 주의 · '+('진입 후보에서 ATR 1배 이상 이격' if distance>band else '재시험 전 조건 미충족')+' · 재시험 없이 진행하면 미체결'])
-        for i,(target,level,ratio) in enumerate(exits,1):
-            lines.append(f"{i}차 {'중간 구조' if i==1 else '확장 목표'} {fmt(target)} · 스윙 {fmt(level)} 앞 · 비용 반영 {ratio:.2f}:1")
-    lines.append(f"현재 {fmt(current)} · 지지 {fmt(m.get('support'))} · 저항 {fmt(m.get('resistance'))} USDT")
-    lines.append('전환 확인 · 반대쪽 경계 종가 돌파 후 1시간봉 재시험과 새로운 고점·저점 구조 확인')
-    hist=[row.get('historical',{}) for row in m.get('directions',[]) if row.get('side')==direction]
-    sample=hist[0].get('sample',0) if hist else 0
-    lines.append('별도 시간순 1시간봉 비교에서 세 전략군 모두 비용 후 평균 손익이 음수였습니다. 아래 유사 사례는 이번 진입 계획의 검증 결과와 구분합니다.')
-    lines.append(f"기존 유사 구간 {sample}건 · 이번 진입 가격의 체결·승률은 별도 검증 필요")
-    if mode=='detailed': lines.append('강한 추세 기준 · 일봉·4시간 EMA 방향과 4시간 스윙이 일치, ADX ≥25, DMI 동행. 박스 기준 · 일봉·4시간 방향 혼재 및 ADX <20.')
+        lines.append('관망 · 가격 구조와 공격 체결이 맞지 않거나 비용 후 보상이 손실보다 작으면 진입 보류')
+        lines.append(f'비용 가정 · 왕복 수수료 {2*live.FEE:.2%}, 스탑 시장가 슬리피지 {live.SLIP:.2%}. 펀딩·급격한 갭은 별도.')
+    if flow is not None:
+        relation='가격 방향을 뒷받침하는지 재시험에서 확인' if direction and direction*flow>0 else '중기 추세의 확인 근거로 쓰기 어려움'
+        lines.append(f"근거 · 15분 순공격 체결 {flow:+.1%}. {relation}.")
+    lines.append(f"구조 근거 · {continuation}. ADX는 추세 강도를 보조하며 방향은 스윙과 EMA가 판단합니다.")
+    if conflict=='충돌': lines.append('반대 근거 · 단기 움직임만으로 상위 추세 전환을 판단할 수 없습니다.')
+    oi=m.get('position_oi')
+    momentum=m.get('indicators',{}).get('f15m',{}).get('rsi')
+    if mode!='simple' and oi is not None and abs(oi)>=.01:
+        lines.append('파생상품 근거 · 열린 계약 수가 크게 변했습니다. 가격과 공격 체결이 같은 쪽으로 이어지는지 확인해야 합니다.')
+    elif mode!='simple' and momentum is not None and (momentum<=30 or momentum>=70):
+        lines.append('모멘텀 근거 · 단기 강도가 극단 구간입니다. 가격 구조가 회복 또는 이탈할 때까지 전환 판단을 유보합니다.')
+    if mode=='detailed':
+        for name,row in frames.items():
+            if row: lines.append(f"{name[1:]} · 스윙 {row['structure']:+d} · EMA 20/50/200 {fmt(row.get('ema20'))}/{fmt(row.get('ema50'))}/{fmt(row.get('ema200'))} · ADX {fmt(row.get('adx'))} · DMI {fmt(row.get('plus_di'))}/{fmt(row.get('minus_di'))}")
+        lines.extend(line.replace('보유 방향','추세 방향').replace('역행 이탈이면 축소를 검토합니다','역행 이탈이면 시나리오를 재평가합니다')
+                     for _,line in holding_evidence(m,direction) if direction)
+    counts=counts or {}
+    resolved=counts.get('target',0)+counts.get('stop',0)
+    lines.append(f"V18.12 실제 추천 전진 관찰 · 체결 {counts.get('filled',0)} · 미진입 {counts.get('no_entry',0)} · 목표/손절 판정 {resolved} · 시간 내 미도달 {counts.get('unresolved',0)} · 데이터 누락 제외 {counts.get('gap',0)}")
+    if resolved>=30:
+        lines.append(f"모형상 목표 선도달 {counts.get('target',0)}/{resolved} · 현재 시나리오 또는 미래 승률과 별개")
+    else:
+        lines.append('판정 30건 미만으로 성과 표시 보류. 현재 제안한 시나리오는 별도 검증 전.')
     lines.append(f"Binance USD-M 완료 봉 · {timestamp(stamp)}")
     return '\n'.join(lines)
 
@@ -1347,8 +1493,15 @@ def handle(message,identity='cmd'):
             return '최신 완료 봉 자료 부족 · 추세 판단 유보'
         by_symbol={m['symbol']:m for m in report['market']}
         mode=get('format','normal')
-        return '\n\n'.join(trend_review(by_symbol[symbol],stamp,mode) if symbol in by_symbol
-                            else f'{symbol} · 최신 자료 부족' for symbol in query)
+        replies=[]
+        for symbol in query:
+            m=by_symbol.get(symbol)
+            if m is None:
+                replies.append(f'{symbol} · 최신 자료 부족')
+                continue
+            previous,counts=observe_trend(m,identity)
+            replies.append(trend_review(m,stamp,mode,previous,counts))
+        return '\n\n'.join(replies)
     prior=get('context/'+identity,{})
     context=parse(message,prior)
     seed=get('seed',3_000_000)
@@ -1520,6 +1673,10 @@ def publish(report,detected):
     for sym in live.SYMS:
         health(sym,None if sym in healthy else errors.get(sym,'최신 완료 봉 없음'))
     for m in report.get('market',[]):
+        try:
+            observe_trend(m)
+        except sqlite3.Error:
+            LOG.exception('Failed to persist trend observation for %s',m['symbol'])
         market_key='market-state/'+m['symbol']
         previous=get(market_key,{})
         values={k:m.get(k) for k in ('funding','oi_change')}

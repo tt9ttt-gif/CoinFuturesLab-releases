@@ -1,6 +1,6 @@
 {
-  "base": "18.11.0",
+  "base": "18.12.0",
   "bump": "minor",
   "channel": "production",
-  "notes": "V18.12: risk-first held-position summaries, read-only multi-timeframe trend analysis and conditional retest plans with documented historical comparison."
+  "notes": "V18.13: actionable trend scenarios, previous-query comparisons, and forward observation of V18.12 recommendations."
 }
