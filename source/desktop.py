@@ -666,7 +666,10 @@ def prioritize_held(lines,p,m,mode,state,action,risk,plan,profit,money,trigger,e
         registered=position_profit(p,p['stop'])
         if registered: loss=max(loss,-registered['stress']/p['margin'])
     severe=loss>=.20 or state=='청산 근접' or direction==-side and (p.get('leverage') or 0)>=20
-    first=lines[0] + (' · 위험 축소 검토' if severe and '청산' not in action and '축소' not in action else '')
+    first=lines[0]
+    if severe and '청산' not in action and '축소' not in action:
+        first=first.removesuffix(action)+'위험 축소 검토'
+        if action=='손절가 설정·조정 우선': first+=' · '+action
     if severe:
         warning=f"손절 시 증거금의 최대 {loss:.2%} 추정 손실 · " if loss>=.20 else ''
         first+='\n⚠️ '+warning+(state if state!='유지' else relation)
@@ -674,7 +677,7 @@ def prioritize_held(lines,p,m,mode,state,action,risk,plan,profit,money,trigger,e
     risks=[line for signal,line in evidence if signal==-side]
     out=[first,f'중장기 {regime} · 강도 {strength} · {relation}',
          '유리 · '+(benefits[0] if benefits else '동행 근거 미확인'),
-         '위험 · '+(risks[0] if risks else lines[1]),
+         '위험 · '+(risks[0] if risks else state if state!='유지' else '청산 근접 또는 손절 손실 확대를 확인' if severe else '추가 위험 신호 미확인'),
          f"현재 손익 {money(profit['gross'] if profit else None)} · 지지 {fmt(m.get('support'))} / 저항 {fmt(m.get('resistance'))}",
          f"다음 확인 · {fmt(trigger)} 부근 15분 종가 재시험, 반대 체결 압력 지속 여부"]
     if severe and p.get('margin'):
@@ -1304,7 +1307,9 @@ def trend_review(m,stamp,mode):
         if a.get('flow') is not None and a.get('volume') is not None:
             lines.append(f"15분 최근 6봉 거래량 {a['volume']:.2f}배 · 순공격 체결 {a['flow']:+.1%}. 가격이 같은 방향으로 움직이는지 확인해야 합니다.")
         for _,line in holding_evidence(m,direction)[:(4 if mode=='detailed' else 2)]:
-            lines.append(line.replace('보유 방향', '추세 방향'))
+            for wording in ('보유 방향에 유리', '보유 방향에 불리', '보유 방향에 중립','보유 방향 판단은 중립입니다'):
+                if not direction: line=line.replace(wording,'방향 판정 보류')
+            lines.append(line.replace('보유 방향', '추세 방향').replace('역행 이탈이면 축소를 검토합니다','이탈이면 시나리오를 재평가합니다'))
         fast=m.get('indicators',{})
         for key,label in [('f5m','5분'),('f1m','1분')]:
             row=fast.get(key,{})
