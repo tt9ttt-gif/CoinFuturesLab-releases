@@ -1,6 +1,6 @@
 {
-  "base": "18.12.0",
+  "base": "18.13.0",
   "bump": "minor",
   "channel": "production",
-  "notes": "V18.13: actionable trend scenarios, previous-query comparisons, and forward observation of V18.12 recommendations."
+  "notes": "V18.14: decision-first entry replies and a separate forward signal ledger."
 }
